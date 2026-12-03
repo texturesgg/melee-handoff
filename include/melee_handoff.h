@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define MELEE_HANDOFF_VERSION_MAJOR 0
-#define MELEE_HANDOFF_VERSION_MINOR 1
+#define MELEE_HANDOFF_VERSION_MINOR 2
 #define MELEE_HANDOFF_VERSION_PATCH 0
 
 #ifndef MELEE_HANDOFF_API
@@ -144,6 +144,18 @@ MELEE_HANDOFF_API int32_t melee_handoff_host_ack(
     MeleeHandoffAckCode code,
     const char* message,
     const char* resume_token);
+
+/* Broadcasts a private MEP-3 `event` notification to all currently authenticated
+ * controllers without blocking. `event_kind` must be non-empty printable
+ * non-whitespace ASCII (<= 128 bytes). `data_json` may be NULL or empty, in
+ * which case `{}` is emitted.
+ *
+ * Returns the number of controllers notified (>= 0), or -1 on invalid arguments,
+ * malformed JSON, or line exceeding 16 KiB. */
+MELEE_HANDOFF_API int32_t melee_handoff_host_emit_event(
+    MeleeHandoffHost* host,
+    const char* event_kind,
+    const char* data_json);
 
 /* Returns the number of currently authenticated controllers. */
 MELEE_HANDOFF_API size_t melee_handoff_host_controller_count(const MeleeHandoffHost* host);

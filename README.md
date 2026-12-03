@@ -6,7 +6,7 @@ Clean-room Rust reference implementation of **MEP-3 (Session & Scenario Handoff)
 
 ## Features
 
-- **MEP-3 v1 typed NDJSON schema (`mep.handoff/1`)**: `hello`, `command` (`focus`, `quit`, `load_replay` / `replay@frame` + takeover, `load_savestate`, `start_match`, `join_room`, `resume`, `set_online`), and structured `ack` (`ok`, `unauthorized`, `unsupported_need`, `busy`, `invalid_argument`, `not_found`, `rejected`, `internal`) with optional opaque `resume_token`s and strict `16 KiB` line bounds.
+- **MEP-3 v1 typed NDJSON schema (`mep.handoff/1`)**: `hello` (with optional `pid`), `command` (`focus`, `quit`, `load_replay` / `replay@frame` + takeover, `load_savestate`, `start_match`, `join_room`, `resume`, `set_online`), structured `ack` (`ok`, `unauthorized`, `unsupported_need`, `busy`, `invalid_argument`, `not_found`, `rejected`, `internal`) with optional opaque `resume_token`s, and private host-to-authenticated-controller `event` notifications with strict `16 KiB` line bounds.
 - **Security by default**:
   - Ephemeral 32-byte OS CSPRNG session tokens encoded as 64 lowercase hex characters, verified in constant time (`constant_time_eq`).
   - Strictly local-only transport: `0600` Unix domain sockets inside `0700` per-user directories on POSIX, or loopback-only TCP (`127.0.0.1` / `[::1]`). Non-loopback endpoints are rejected.

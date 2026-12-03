@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    Ack, AckCode, Capability, ClientInfo, Command, Descriptor, Error, HandoffAction, HandoffEndpoint, HandoffMessage,
-    HandoffTarget, Hello, MAX_LINE_BYTES, PROTOCOL_VERSION, SCHEMA, TOKEN_BYTES, Transport, check_needs,
-    constant_time_eq, decode_line, encode_line, is_loopback_address, parse_handoff_env, validate_action,
+    Ack, AckCode, Capability, ClientInfo, Command, Descriptor, Error, HandoffAction, HandoffEndpoint, HandoffEvent,
+    HandoffMessage, HandoffTarget, Hello, MAX_LINE_BYTES, PROTOCOL_VERSION, SCHEMA, TOKEN_BYTES, Transport,
+    check_needs, constant_time_eq, decode_line, encode_line, is_loopback_address, parse_handoff_env, validate_action,
     validate_token,
 };
 
@@ -21,6 +21,7 @@ pub const MAX_CONTROLLERS: usize = 4;
 /// Maximum validated commands buffered in [`HandoffHost`] before replying [`AckCode::Busy`].
 pub const MAX_PENDING_COMMANDS: usize = 64;
 
+const MAX_PENDING_EVENTS: usize = 1024;
 const PER_CLIENT_TX_CAP: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -531,6 +532,7 @@ impl HandoffHost {
             token: target.token.clone(),
             client: client.clone(),
             capabilities: capabilities.clone(),
+            pid: Some(std::process::id()),
         }))?;
 
         let mut peer = PeerConn::new(1, stream);
@@ -676,6 +678,7 @@ impl HandoffHost {
             token: self.token.clone(),
             client: self.client.clone(),
             capabilities: self.capabilities.clone(),
+            pid: Some(std::process::id()),
         }))
         .ok();
 
@@ -727,17 +730,19 @@ impl HandoffHost {
                             continue;
                         }
                         if let HandoffAction::Unknown { kind, .. } = &cmd.action {
-                            let ack = Ack::err(
-                                cmd.id,
-                                AckCode::UnsupportedNeed,
-                                Some(format!("unsupported action kind: {kind}")),
-                            );
-                            if let Ok(line) = encode_line(&HandoffMessage::Ack(ack)) {
-                                let _ = self.peers[i].enqueue_line(&line);
+                            let has_custom_need = cmd.need.iter().any(|cap| matches!(cap, Capability::Other(_)));
+                            if !has_custom_need {
+                                let ack = Ack::err(
+                                    cmd.id,
+                                    AckCode::UnsupportedNeed,
+                                    Some(format!("unsupported action kind: {kind}")),
+                                );
+                                if let Ok(line) = encode_line(&HandoffMessage::Ack(ack)) {
+                                    let _ = self.peers[i].enqueue_line(&line);
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        if let Err(reason) = validate_action(&cmd.action) {
+                        } else if let Err(reason) = validate_action(&cmd.action) {
                             let ack = Ack::err(cmd.id, AckCode::InvalidArgument, Some(reason));
                             if let Ok(line) = encode_line(&HandoffMessage::Ack(ack)) {
                                 let _ = self.peers[i].enqueue_line(&line);
@@ -754,8 +759,9 @@ impl HandoffHost {
                         let conn_id = self.peers[i].id;
                         self.pending.push_back(PendingCommand { conn_id, command: cmd });
                     }
-                    Ok(HandoffMessage::Ack(_)) => {
-                        // Controllers should not send acks to hosts; ignore if authenticated, disconnect if not.
+                    Ok(HandoffMessage::Ack(_) | HandoffMessage::Event(_)) => {
+                        // Controllers should not send host-to-controller acks or events;
+                        // ignore if authenticated, disconnect if not.
                         if !self.peers[i].authenticated {
                             self.peers[i].close_after_flush = true;
                         }
@@ -802,6 +808,32 @@ impl HandoffHost {
             let _ = peer.flush_tx();
         }
         Ok(())
+    }
+
+    /// Broadcasts a private MEP-3 [`HandoffEvent`] notification to all currently
+    /// authenticated controllers without blocking and returns the number of
+    /// controllers to which the event was written/queued.
+    ///
+    /// Returns `0` if `event` fails validation or encoding, or if no authenticated
+    /// controllers are connected. Disconnected peers are cleaned up cleanly.
+    pub fn emit_event(&mut self, event: &HandoffEvent) -> usize {
+        let Ok(line) = encode_line(&HandoffMessage::Event(event.clone())) else {
+            return 0;
+        };
+        let mut sent = 0;
+        let mut i = 0;
+        while i < self.peers.len() {
+            if self.peers[i].authenticated && !self.peers[i].close_after_flush && self.peers[i].enqueue_line(&line) {
+                if self.peers[i].flush_tx() {
+                    sent += 1;
+                } else {
+                    self.peers.swap_remove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        sent
     }
 
     fn accept_pending(&mut self) {
@@ -862,6 +894,86 @@ pub struct HandoffController {
     reader: BufReader<LocalStream>,
     writer: LocalStream,
     peer_hello: Hello,
+    pending_events: VecDeque<HandoffEvent>,
+}
+
+/// Owned `Send` read half returned by [`HandoffController::split`].
+pub struct HandoffControllerReader {
+    reader: BufReader<LocalStream>,
+    peer_hello: Hello,
+    pending_events: VecDeque<HandoffEvent>,
+}
+
+/// Owned `Send` write half returned by [`HandoffController::split`].
+pub struct HandoffControllerWriter {
+    writer: LocalStream,
+    peer_hello: Hello,
+}
+
+impl HandoffControllerReader {
+    /// Returns the authenticated host's [`Hello`] metadata and advertised capabilities.
+    #[must_use]
+    pub fn peer_hello(&self) -> &Hello {
+        &self.peer_hello
+    }
+
+    /// Returns `true` if the connected host advertised `cap` in its `hello.capabilities`.
+    #[must_use]
+    pub fn supports(&self, cap: &Capability) -> bool {
+        self.peer_hello.capabilities.contains(cap)
+    }
+
+    /// Sets an optional read timeout for subsequent [`HandoffControllerReader::next_message`] calls.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), Error> {
+        self.reader.get_ref().set_read_timeout(timeout).map_err(Error::io_plain)
+    }
+
+    /// Drains any [`HandoffEvent`] frames buffered before [`HandoffController::split`].
+    pub fn drain_events(&mut self) -> Vec<HandoffEvent> {
+        self.pending_events.drain(..).collect()
+    }
+
+    /// Reads the next MEP-3 message (`Ack` or `Event`) from the host, returning
+    /// `Ok(None)` on clean EOF.
+    ///
+    /// Any [`HandoffEvent`] buffered prior to [`HandoffController::split`] is
+    /// yielded first in arrival order.
+    pub fn next_message(&mut self) -> Result<Option<HandoffMessage>, Error> {
+        if let Some(ev) = self.pending_events.pop_front() {
+            return Ok(Some(HandoffMessage::Event(ev)));
+        }
+        let Some(raw) = read_bounded_line(&mut self.reader)? else {
+            return Ok(None);
+        };
+        decode_line(&raw).map(Some)
+    }
+}
+
+impl HandoffControllerWriter {
+    /// Returns the authenticated host's [`Hello`] metadata and advertised capabilities.
+    #[must_use]
+    pub fn peer_hello(&self) -> &Hello {
+        &self.peer_hello
+    }
+
+    /// Returns `true` if the connected host advertised `cap` in its `hello.capabilities`.
+    #[must_use]
+    pub fn supports(&self, cap: &Capability) -> bool {
+        self.peer_hello.capabilities.contains(cap)
+    }
+
+    /// Sets an optional write timeout for subsequent [`HandoffControllerWriter::send_command_async`] calls.
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), Error> {
+        self.writer.set_write_timeout(timeout).map_err(Error::io_plain)
+    }
+
+    /// Writes one MEP-3 [`Command`] to the host without waiting for its [`Ack`].
+    ///
+    /// Pair with [`HandoffControllerReader::next_message`] on a dedicated reader thread.
+    pub fn send_command_async(&mut self, cmd: &Command) -> Result<(), Error> {
+        let line = encode_line(&HandoffMessage::Command(cmd.clone()))?;
+        write_ndjson_line(&mut self.writer, &line)
+    }
 }
 
 impl HandoffController {
@@ -917,6 +1029,7 @@ impl HandoffController {
             token: target.token.clone(),
             client,
             capabilities: Vec::new(),
+            pid: Some(std::process::id()),
         }))?;
         write_ndjson_line(&mut writer, &hello_line)?;
 
@@ -932,6 +1045,7 @@ impl HandoffController {
                     reader,
                     writer,
                     peer_hello,
+                    pending_events: VecDeque::new(),
                 })
             }
             HandoffMessage::Ack(ack) if ack.code == AckCode::Unauthorized => Err(Error::Unauthorized),
@@ -953,28 +1067,86 @@ impl HandoffController {
         self.peer_hello.capabilities.contains(cap)
     }
 
-    /// Sets an optional read timeout for subsequent [`HandoffController::send_command`] calls.
+    /// Sets an optional read timeout for subsequent [`HandoffController::send_command`]
+    /// and [`HandoffController::next_message`] calls.
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), Error> {
         self.reader.get_ref().set_read_timeout(timeout).map_err(Error::io_plain)
     }
 
-    /// Sends one MEP-3 [`Command`] and waits for its corresponding [`Ack`].
-    pub fn send_command(&mut self, command: &Command) -> Result<Ack, Error> {
+    /// Writes one MEP-3 [`Command`] without waiting for its [`Ack`].
+    pub fn write_command(&mut self, command: &Command) -> Result<(), Error> {
         let line = encode_line(&HandoffMessage::Command(command.clone()))?;
-        write_ndjson_line(&mut self.writer, &line)?;
-        let Some(raw) = read_bounded_line(&mut self.reader)? else {
-            return Err(Error::Io {
-                path: None,
-                source: std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "host closed handoff stream"),
-            });
-        };
-        match decode_line(&raw)? {
-            HandoffMessage::Ack(ack) => Ok(ack),
-            other => Err(Error::Protocol(format!(
-                "expected MEP-3 ack for command `{}`, got {other:?}",
-                command.id
-            ))),
+        write_ndjson_line(&mut self.writer, &line)
+    }
+
+    /// Reads the next MEP-3 message (`Ack` or `Event`) from the host, returning
+    /// `Ok(None)` on clean EOF.
+    ///
+    /// Any [`HandoffEvent`] frames buffered during earlier [`HandoffController::send_command`]
+    /// calls are yielded first in arrival order.
+    pub fn next_message(&mut self) -> Result<Option<HandoffMessage>, Error> {
+        if let Some(ev) = self.pending_events.pop_front() {
+            return Ok(Some(HandoffMessage::Event(ev)));
         }
+        let Some(raw) = read_bounded_line(&mut self.reader)? else {
+            return Ok(None);
+        };
+        decode_line(&raw).map(Some)
+    }
+
+    /// Drains any [`HandoffEvent`] frames that arrived interleaved during earlier
+    /// [`HandoffController::send_command`] calls, in arrival order.
+    pub fn drain_events(&mut self) -> Vec<HandoffEvent> {
+        self.pending_events.drain(..).collect()
+    }
+
+    /// Sends one MEP-3 [`Command`] and waits for its corresponding [`Ack`].
+    ///
+    /// Any asynchronous [`HandoffEvent`] frames arriving before the [`Ack`] are
+    /// buffered in order and can be retrieved with [`HandoffController::drain_events`]
+    /// or [`HandoffController::next_message`].
+    pub fn send_command(&mut self, command: &Command) -> Result<Ack, Error> {
+        self.write_command(command)?;
+        loop {
+            let Some(raw) = read_bounded_line(&mut self.reader)? else {
+                return Err(Error::Io {
+                    path: None,
+                    source: std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "host closed handoff stream"),
+                });
+            };
+            match decode_line(&raw)? {
+                HandoffMessage::Ack(ack) => return Ok(ack),
+                HandoffMessage::Event(ev) => {
+                    if self.pending_events.len() >= MAX_PENDING_EVENTS {
+                        self.pending_events.pop_front();
+                    }
+                    self.pending_events.push_back(ev);
+                }
+                other => {
+                    return Err(Error::Protocol(format!(
+                        "expected MEP-3 ack for command `{}`, got {other:?}",
+                        command.id
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Splits this controller into independent `Send` reader and writer halves so a
+    /// background thread can read `Ack` and `Event` frames while another thread
+    /// dispatches commands.
+    #[must_use]
+    pub fn split(self) -> (HandoffControllerReader, HandoffControllerWriter) {
+        let writer = HandoffControllerWriter {
+            writer: self.writer,
+            peer_hello: self.peer_hello.clone(),
+        };
+        let reader = HandoffControllerReader {
+            reader: self.reader,
+            peer_hello: self.peer_hello,
+            pending_events: self.pending_events,
+        };
+        (reader, writer)
     }
 }
 
@@ -1048,6 +1220,26 @@ impl HandoffControllerListener {
         &self.token
     }
 
+    /// Configures whether [`HandoffControllerListener::accept`] blocks or returns
+    /// [`std::io::ErrorKind::WouldBlock`] immediately when no host is pending.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), Error> {
+        match &self.listener {
+            #[cfg(unix)]
+            Listener::Unix { listener, .. } => listener.set_nonblocking(nonblocking).map_err(Error::io_plain),
+            Listener::Tcp { listener, .. } => listener.set_nonblocking(nonblocking).map_err(Error::io_plain),
+        }
+    }
+
+    /// Returns the bound loopback TCP socket address if listening on TCP.
+    #[must_use]
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        match &self.listener {
+            Listener::Tcp { addr, .. } => Some(*addr),
+            #[cfg(unix)]
+            Listener::Unix { .. } => None,
+        }
+    }
+
     /// Accepts one connecting host, verifies its `hello` token in constant time,
     /// sends the controller's `hello`, and returns an authenticated [`HandoffController`].
     pub fn accept(&self, client: ClientInfo, io_timeout: Option<Duration>) -> Result<HandoffController, Error> {
@@ -1063,6 +1255,9 @@ impl HandoffControllerListener {
                 LocalStream::Tcp(s)
             }
         };
+        // Reset accepted stream to blocking mode so `io_timeout` works consistently
+        // on platforms (such as macOS) where accepted sockets inherit O_NONBLOCK.
+        stream.set_nonblocking(false).map_err(Error::io_plain)?;
         stream.set_read_timeout(io_timeout).map_err(Error::io_plain)?;
         stream.set_write_timeout(io_timeout).map_err(Error::io_plain)?;
         let mut writer = stream.try_clone().map_err(Error::io_plain)?;
@@ -1088,6 +1283,7 @@ impl HandoffControllerListener {
             token: self.token.clone(),
             client,
             capabilities: Vec::new(),
+            pid: Some(std::process::id()),
         }))?;
         write_ndjson_line(&mut writer, &ctrl_hello)?;
 
@@ -1095,6 +1291,7 @@ impl HandoffControllerListener {
             reader,
             writer,
             peer_hello,
+            pending_events: VecDeque::new(),
         })
     }
 }

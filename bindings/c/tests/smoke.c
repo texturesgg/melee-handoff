@@ -41,10 +41,17 @@ int main(void) {
         "tcp://192.168.1.50:9000#0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
     assert(bad == NULL);
 
-    /* Invalid args on ack/poll fail cleanly without crashing. */
+    /* Invalid args on ack/poll/emit_event fail cleanly without crashing. */
     assert(melee_handoff_host_poll(NULL, &cmd) == -1);
     assert(melee_handoff_host_ack(host, 1, NULL, MELEE_HANDOFF_ACK_OK, "ok", NULL) == -1);
     assert(melee_handoff_host_ack(host, 1, "cmd-1", MELEE_HANDOFF_ACK_OK, "ok", "rt_smoke") == 0);
+    assert(melee_handoff_host_emit_event(NULL, "restarting", NULL) == -1);
+    assert(melee_handoff_host_emit_event(host, NULL, NULL) == -1);
+    assert(melee_handoff_host_emit_event(host, "bad kind", "{}") == -1);
+    assert(melee_handoff_host_emit_event(host, "restarting", "{invalid") == -1);
+    assert(melee_handoff_host_emit_event(host, "restarting", NULL) == 0);
+    assert(melee_handoff_host_emit_event(host, "restarting", "") == 0);
+    assert(melee_handoff_host_emit_event(host, "restarting", "{\"resume_token\":\"rt_smoke\"}") == 0);
 
     melee_handoff_host_destroy(host);
 

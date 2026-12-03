@@ -4,14 +4,14 @@
 //! and C-API FFI roundtrip.
 
 use melee_handoff::{
-    Ack, AckCode, Capability, ClientInfo, Command, Descriptor, Error, HandoffAction, HandoffEndpoint, HandoffMessage,
-    PROTOCOL_VERSION, PlayerKind, ResumeToken, RoomRole, SCHEMA, Transport, check_needs, constant_time_eq, decode_line,
-    encode_line, is_loopback_address, parse_handoff_env, validate_action,
+    Ack, AckCode, Capability, ClientInfo, Command, Descriptor, Error, HandoffAction, HandoffEndpoint, HandoffEvent,
+    HandoffMessage, PROTOCOL_VERSION, PlayerKind, ResumeToken, RoomRole, SCHEMA, Transport, check_needs,
+    constant_time_eq, decode_line, encode_line, is_loopback_address, parse_handoff_env, validate_action,
 };
 
 #[test]
 fn mep3_section_7_valid_conformance_vectors() {
-    // 1. hello
+    // 1. hello (without optional pid — backwards-compatible with v0.1.0)
     let hello_line = r#"{"schema":"mep.handoff/1","type":"hello","protocol_version":1,"token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","client":{"name":"example-host","version":"1.0.0"},"capabilities":["focus","quit","load_replay","replay_takeover","load_savestate","start_match","join_room","resume","set_online"]}"#;
     let msg = decode_line(hello_line).unwrap();
     assert!(matches!(
@@ -20,8 +20,11 @@ fn mep3_section_7_valid_conformance_vectors() {
             if h.protocol_version == 1
                 && h.client.name == "example-host"
                 && h.capabilities.len() == 9
+                && h.pid.is_none()
     ));
-    assert_eq!(decode_line(&encode_line(&msg).unwrap()).unwrap(), msg);
+    let reencoded_hello = encode_line(&msg).unwrap();
+    assert!(!reencoded_hello.contains("\"pid\""));
+    assert_eq!(decode_line(&reencoded_hello).unwrap(), msg);
 
     // 2. command (focus)
     let focus_line =
@@ -166,6 +169,37 @@ fn mep3_section_7_valid_conformance_vectors() {
         }
         other => panic!("unexpected: {other:?}"),
     }
+
+    // 13. hello with optional pid
+    let hello_pid_line = r#"{"schema":"mep.handoff/1","type":"hello","protocol_version":1,"token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","client":{"name":"example-host","version":"1.0.0"},"capabilities":["focus","quit"],"pid":48120}"#;
+    let msg = decode_line(hello_pid_line).unwrap();
+    assert!(matches!(
+        &msg,
+        HandoffMessage::Hello(h) if h.pid == Some(48120) && h.capabilities.len() == 2
+    ));
+    let encoded_pid = encode_line(&msg).unwrap();
+    assert!(encoded_pid.contains("\"pid\":48120"));
+    assert_eq!(decode_line(&encoded_pid).unwrap(), msg);
+
+    // 14. event (host -> authenticated controller)
+    let event_line =
+        r#"{"schema":"mep.handoff/1","type":"event","event":"restarting","data":{"resume_token":"rt_0194f2a8c9d0"}}"#;
+    let msg = decode_line(event_line).unwrap();
+    assert!(matches!(
+        &msg,
+        HandoffMessage::Event(ev)
+            if ev.event == "restarting"
+                && ev.data.get("resume_token").and_then(|v| v.as_str()) == Some("rt_0194f2a8c9d0")
+    ));
+    assert_eq!(decode_line(&encode_line(&msg).unwrap()).unwrap(), msg);
+
+    // Event with omitted `data` defaults to empty JSON object `{}`.
+    let minimal_event = r#"{"schema":"mep.handoff/1","type":"event","event":"x.example.ping"}"#;
+    let msg = decode_line(minimal_event).unwrap();
+    assert_eq!(
+        msg,
+        HandoffMessage::Event(HandoffEvent::new("x.example.ping", serde_json::json!({})).unwrap())
+    );
 }
 
 #[test]
@@ -268,6 +302,25 @@ fn mep3_section_7_rejection_vectors() {
         .is_err()
     );
     assert!(validate_action(&HandoffAction::LoadSavestate { path: "".into() }).is_err());
+
+    // 9. Invalid event kinds rejected (empty, whitespace, >128 bytes, non-ASCII)
+    assert!(matches!(
+        decode_line(r#"{"schema":"mep.handoff/1","type":"event","event":"","data":{}}"#),
+        Err(Error::Protocol(_))
+    ));
+    assert!(matches!(
+        decode_line(r#"{"schema":"mep.handoff/1","type":"event","event":"bad event","data":{}}"#),
+        Err(Error::Protocol(_))
+    ));
+    assert!(matches!(
+        HandoffEvent::new("a".repeat(129), serde_json::json!({})),
+        Err(Error::Protocol(_))
+    ));
+    assert!(matches!(
+        HandoffEvent::new("event\u{00e9}", serde_json::json!({})),
+        Err(Error::Protocol(_))
+    ));
+    assert!(HandoffEvent::new("a".repeat(128), serde_json::json!({"ok": true})).is_ok());
 }
 
 #[cfg(feature = "transport")]
@@ -502,6 +555,7 @@ fn live_launcher_spawned_mep3_handoff_env_roundtrip() {
         )
         .unwrap();
     assert_eq!(ctrl.peer_hello().client.name, "spawned-host");
+    assert_eq!(ctrl.peer_hello().pid, Some(std::process::id()));
     assert!(ctrl.supports(&Capability::JoinRoom));
 
     let ack = ctrl
@@ -532,7 +586,8 @@ fn c_api_ffi_roundtrip_and_resume_token() {
     use std::time::Duration;
 
     use melee_handoff::ffi::{
-        MeleeHandoffCommand, host_ack, host_controller_count, host_create, host_destroy, host_handoff_env, host_poll,
+        MeleeHandoffCommand, host_ack, host_controller_count, host_create, host_destroy, host_emit_event,
+        host_handoff_env, host_poll,
     };
     use melee_handoff::{HandoffController, parse_handoff_env};
 
@@ -584,6 +639,15 @@ fn c_api_ffi_roundtrip_and_resume_token() {
         assert!(ack.ok);
         assert_eq!(ack.code, AckCode::Ok);
         assert_eq!(ack.resume_token.as_ref().map(ResumeToken::as_str), Some("rt_ffi_1"));
+
+        // Receive private event emitted via melee_handoff_host_emit_event.
+        let ev_msg = ctrl.next_message().unwrap().unwrap();
+        assert_eq!(
+            ev_msg,
+            HandoffMessage::Event(
+                HandoffEvent::new("room_invite", serde_json::json!({"room_code": "FFI-99"})).unwrap()
+            )
+        );
     });
 
     let mut cmd = MeleeHandoffCommand {
@@ -629,6 +693,11 @@ fn c_api_ffi_roundtrip_and_resume_token() {
             let rt = CString::new("rt_ffi_1").unwrap();
             let ack_rc = unsafe { host_ack(host, cmd.conn_id, cmd.id, 0, ok_msg.as_ptr(), rt.as_ptr()) };
             assert_eq!(ack_rc, 0);
+
+            let ev_kind = CString::new("room_invite").unwrap();
+            let ev_data = CString::new(r#"{"room_code":"FFI-99"}"#).unwrap();
+            let ev_rc = unsafe { host_emit_event(host, ev_kind.as_ptr(), ev_data.as_ptr()) };
+            assert_eq!(ev_rc, 1);
             break;
         }
         thread::sleep(Duration::from_millis(5));
@@ -718,4 +787,215 @@ fn unix_socket_and_descriptor_enforce_0600_permissions() {
 
     assert!(!std::path::Path::new(sock_path).exists());
     assert!(!desc_path.exists());
+}
+
+#[cfg(feature = "transport")]
+#[test]
+fn emit_event_split_reader_writer_interleaved_and_nonblocking_listener() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+    use std::time::Duration;
+
+    use melee_handoff::{
+        HandoffController, HandoffControllerListener, HandoffControllerReader, HandoffControllerWriter, HandoffHost,
+        parse_handoff_env,
+    };
+
+    fn assert_send<T: Send>() {}
+    assert_send::<HandoffControllerReader>();
+    assert_send::<HandoffControllerWriter>();
+
+    // 1. Non-blocking HandoffControllerListener returns WouldBlock when idle and exposes local_addr().
+    let listener = HandoffControllerListener::bind_loopback_tcp().unwrap();
+    let bound_addr = listener.local_addr().unwrap();
+    assert!(bound_addr.ip().is_loopback());
+    assert_ne!(bound_addr.port(), 0);
+    listener.set_nonblocking(true).unwrap();
+
+    let launcher_info = ClientInfo {
+        name: "test-launcher".into(),
+        version: "0.2.0".into(),
+    };
+    let would_block = listener.accept(launcher_info.clone(), Some(Duration::from_secs(2)));
+    assert!(matches!(
+        would_block,
+        Err(Error::Io { ref source, .. }) if source.kind() == std::io::ErrorKind::WouldBlock
+    ));
+
+    // Spawn an outbound host connecting to MEP3_HANDOFF; poll accept non-blocking until connected.
+    let env_str = listener.handoff_env().to_owned();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_host = Arc::clone(&stop);
+
+    let host_thread = thread::spawn(move || {
+        let mut host = HandoffHost::connect_env(
+            &env_str,
+            ClientInfo {
+                name: "split-host".into(),
+                version: "0.2.0".into(),
+            },
+            vec![Capability::Focus, Capability::Other("x.example.ranked".into())],
+        )
+        .unwrap();
+
+        let mut sent_interleaved = false;
+        while !stop_host.load(Ordering::Relaxed) {
+            host.poll();
+            while let Some(pending) = host.next_command() {
+                if !sent_interleaved && pending.command.id == "cmd-interleaved" {
+                    sent_interleaved = true;
+                    // Emit two private events BEFORE replying with Ack to test interleaving.
+                    let n1 = host.emit_event(
+                        &HandoffEvent::new("device_auth", serde_json::json!({"code": "ABCD-1234"})).unwrap(),
+                    );
+                    let n2 = host
+                        .emit_event(&HandoffEvent::new("room_invite", serde_json::json!({"room": "PRIV-99"})).unwrap());
+                    assert_eq!(n1, 1);
+                    assert_eq!(n2, 1);
+                    host.send_ack(pending.conn_id, Ack::ok(pending.command.id, Some("focused"), None))
+                        .unwrap();
+                } else if pending.command.id == "cmd-split-1" {
+                    host.send_ack(pending.conn_id, Ack::ok(pending.command.id, Some("split-ok"), None))
+                        .unwrap();
+                    let n = host.emit_event(
+                        &HandoffEvent::new("restarting", serde_json::json!({"resume_token": "rt_next"})).unwrap(),
+                    );
+                    assert_eq!(n, 1);
+                } else if let HandoffAction::Unknown { ref kind, .. } = pending.command.action {
+                    assert_eq!(kind, "x.example.ranked.queue");
+                    host.send_ack(pending.conn_id, Ack::ok(pending.command.id, Some("ranked-ok"), None))
+                        .unwrap();
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let mut ctrl = loop {
+        match listener.accept(launcher_info.clone(), Some(Duration::from_secs(2))) {
+            Ok(c) => break c,
+            Err(Error::Io { ref source, .. }) if source.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("unexpected accept error: {e}"),
+        }
+    };
+    assert_eq!(ctrl.peer_hello().pid, Some(std::process::id()));
+    assert_eq!(ctrl.peer_hello().client.name, "split-host");
+
+    // 2. Interleaved events arriving during send_command() are buffered in order in drain_events().
+    let ack = ctrl
+        .send_command(&Command {
+            id: "cmd-interleaved".into(),
+            need: vec![Capability::Focus],
+            action: HandoffAction::Focus,
+        })
+        .unwrap();
+    assert!(ack.ok);
+    assert_eq!(ack.id, "cmd-interleaved");
+    let drained = ctrl.drain_events();
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].event, "device_auth");
+    assert_eq!(drained[0].data["code"], "ABCD-1234");
+    assert_eq!(drained[1].event, "room_invite");
+    assert_eq!(drained[1].data["room"], "PRIV-99");
+    assert!(ctrl.drain_events().is_empty());
+
+    // 3. Custom x.<vendor>.* action works when its capability is in `need`, fails closed when omitted.
+    let bad_custom = ctrl
+        .send_command(&Command {
+            id: "cmd-custom-no-need".into(),
+            need: vec![Capability::Focus],
+            action: HandoffAction::Unknown {
+                kind: "x.example.ranked.queue".into(),
+                raw: serde_json::json!({"kind": "x.example.ranked.queue"}),
+            },
+        })
+        .unwrap();
+    assert!(!bad_custom.ok);
+    assert_eq!(bad_custom.code, AckCode::UnsupportedNeed);
+
+    let ok_custom = ctrl
+        .send_command(&Command {
+            id: "cmd-custom-ok".into(),
+            need: vec![Capability::Other("x.example.ranked".into())],
+            action: HandoffAction::Unknown {
+                kind: "x.example.ranked.queue".into(),
+                raw: serde_json::json!({"kind": "x.example.ranked.queue", "tier": "gold"}),
+            },
+        })
+        .unwrap();
+    assert!(ok_custom.ok);
+    assert_eq!(ok_custom.message.as_deref(), Some("ranked-ok"));
+
+    // 4. Split controller into Send reader and writer threads for concurrent Ack + Event handling.
+    let (mut reader, mut writer) = ctrl.split();
+    assert_eq!(reader.peer_hello().pid, Some(std::process::id()));
+    assert_eq!(writer.peer_hello().pid, Some(std::process::id()));
+    assert!(writer.supports(&Capability::Focus));
+
+    let reader_thread = thread::spawn(move || {
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let msg = reader.next_message().unwrap().unwrap();
+            received.push(msg);
+        }
+        received
+    });
+
+    writer
+        .send_command_async(&Command {
+            id: "cmd-split-1".into(),
+            need: vec![Capability::Focus],
+            action: HandoffAction::Focus,
+        })
+        .unwrap();
+
+    let msgs = reader_thread.join().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert!(matches!(&msgs[0], HandoffMessage::Ack(a) if a.ok && a.id == "cmd-split-1"));
+    assert!(matches!(
+        &msgs[1],
+        HandoffMessage::Event(ev)
+            if ev.event == "restarting" && ev.data["resume_token"] == "rt_next"
+    ));
+
+    drop(writer);
+    stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+
+    // 5. Host listening mode also propagates Hello.pid and tolerates disconnected peers on emit_event.
+    let mut host = HandoffHost::bind_loopback_tcp(
+        ClientInfo {
+            name: "listening-host".into(),
+            version: "0.2.0".into(),
+        },
+        vec![Capability::Focus],
+        None,
+    )
+    .unwrap();
+    let target = parse_handoff_env(host.handoff_env().unwrap()).unwrap();
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let stop2_bg = Arc::clone(&stop2);
+    let host2_thread = thread::spawn(move || {
+        while !stop2_bg.load(Ordering::Relaxed) {
+            host.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        host
+    });
+
+    let c1 = HandoffController::connect(&target, launcher_info.clone()).unwrap();
+    assert_eq!(c1.peer_hello().pid, Some(std::process::id()));
+    drop(c1);
+
+    stop2.store(true, Ordering::Relaxed);
+    let mut host = host2_thread.join().unwrap();
+    // Emitting an event after controller dropped must not panic or hang; returns 0 or cleans up cleanly.
+    let _ = host.emit_event(&HandoffEvent::new("restarting", serde_json::json!({})).unwrap());
+    host.poll();
+    assert_eq!(host.controller_count(), 0);
 }

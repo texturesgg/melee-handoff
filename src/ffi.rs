@@ -17,7 +17,10 @@ use std::ptr;
 use std::slice;
 
 use crate::schema::action_to_value;
-use crate::{Ack, AckCode, Capability, ClientInfo, HANDOFF_ENV_VAR, HandoffAction, HandoffHost, ResumeToken, RoomRole};
+use crate::{
+    Ack, AckCode, Capability, ClientInfo, HANDOFF_ENV_VAR, HandoffAction, HandoffEvent, HandoffHost, HandoffMessage,
+    ResumeToken, RoomRole, encode_line,
+};
 
 /// Canonical C99/C++17 header (`include/melee_handoff.h`) bundled in the crate
 /// tarball so C/C++ and Rust-bundling hosts can emit or include it directly.
@@ -381,6 +384,54 @@ pub unsafe extern "C" fn host_ack(
     .unwrap_or(-1)
 }
 
+/// Broadcasts a private MEP-3 `event` notification to all currently authenticated
+/// controllers without blocking.
+///
+/// `data_json` may be NULL or empty, in which case an empty JSON object `{}` is
+/// emitted. Returns the number of controllers notified (`>= 0`), or `-1` on
+/// invalid arguments, invalid `event_kind`, malformed JSON, or oversized line.
+///
+/// # Safety
+/// `host` must be valid; `event_kind` and `data_json` must be NULL or valid
+/// NUL-terminated UTF-8 strings.
+pub unsafe extern "C" fn host_emit_event(
+    host: *mut MeleeHandoffHost,
+    event_kind: *const c_char,
+    data_json: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = (unsafe { host.as_mut() }) else {
+            return -1;
+        };
+        let Some(kind) = (unsafe { opt_cstr(event_kind) }) else {
+            return -1;
+        };
+        let data: serde_json::Value = if data_json.is_null() {
+            serde_json::Value::Object(serde_json::Map::new())
+        } else {
+            let Ok(raw) = (unsafe { CStr::from_ptr(data_json) }).to_str() else {
+                return -1;
+            };
+            if raw.is_empty() {
+                serde_json::Value::Object(serde_json::Map::new())
+            } else {
+                match serde_json::from_str(raw) {
+                    Ok(v) => v,
+                    Err(_) => return -1,
+                }
+            }
+        };
+        let Ok(ev) = HandoffEvent::new(kind, data) else {
+            return -1;
+        };
+        if encode_line(&HandoffMessage::Event(ev.clone())).is_err() {
+            return -1;
+        }
+        i32::try_from(h.inner.emit_event(&ev)).unwrap_or(i32::MAX)
+    }))
+    .unwrap_or(-1)
+}
+
 /// Returns the number of currently authenticated controllers.
 ///
 /// # Safety
@@ -405,7 +456,7 @@ pub unsafe extern "C" fn host_destroy(host: *mut MeleeHandoffHost) {
     }));
 }
 
-/// Defines and exports all 7 `#[unsafe(no_mangle)]` `melee_handoff_host_*`
+/// Defines and exports all 8 `#[unsafe(no_mangle)]` `melee_handoff_host_*`
 /// C99 ABI symbols in the invoking crate.
 ///
 /// Invoke this once in a `staticlib`/`cdylib` crate (such as `melee-handoff-c`
@@ -489,6 +540,19 @@ macro_rules! export_c_api {
             resume_token: *const ::std::ffi::c_char,
         ) -> i32 {
             unsafe { $crate::ffi::host_ack(host, conn_id, command_id, code, message, resume_token) }
+        }
+
+        /// Broadcasts a private MEP-3 `event` notification to authenticated controllers.
+        ///
+        /// # Safety
+        /// See [`melee_handoff::ffi::host_emit_event`].
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn melee_handoff_host_emit_event(
+            host: *mut $crate::ffi::MeleeHandoffHost,
+            event_kind: *const ::std::ffi::c_char,
+            data_json: *const ::std::ffi::c_char,
+        ) -> i32 {
+            unsafe { $crate::ffi::host_emit_event(host, event_kind, data_json) }
         }
 
         /// Returns the number of currently authenticated controllers.

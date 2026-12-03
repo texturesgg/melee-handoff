@@ -21,6 +21,7 @@ pub const TOKEN_BYTES: usize = 32;
 pub const TOKEN_HEX_LEN: usize = TOKEN_BYTES * 2;
 
 const MAX_COMMAND_ID_BYTES: usize = 128;
+const MAX_EVENT_KIND_BYTES: usize = 128;
 const MAX_TOKEN_BYTES: usize = 256;
 const MAX_RESUME_TOKEN_BYTES: usize = 1024;
 const MAX_PLAYER_PORT: u8 = 8;
@@ -413,6 +414,9 @@ pub struct Hello {
     /// Capabilities advertised by the sender.
     #[serde(default)]
     pub capabilities: Vec<Capability>,
+    /// Optional OS process ID of the sending peer (e.g. reported by outbound `MEP3_HANDOFF` hosts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
 }
 
 /// Player controller kind inside [`MatchPlayerSpec`].
@@ -763,6 +767,59 @@ impl Ack {
     }
 }
 
+/// One-way host-to-authenticated-controller notification (`type == "event"`).
+///
+/// Intended for private launcher-only session updates that must not be broadcast
+/// on public MEP-2 streams (such as private invite/room codes, device sign-in
+/// codes/URLs, or `restarting` handoff notices).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffEvent {
+    /// Non-empty printable non-whitespace ASCII event kind (`0x21..=0x7E`, `<= 128` bytes).
+    pub event: String,
+    /// Structured JSON payload associated with the event (defaults to `{}` when omitted).
+    #[serde(default = "default_event_data")]
+    pub data: Value,
+}
+
+fn default_event_data() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+impl HandoffEvent {
+    /// Creates and validates a new [`HandoffEvent`].
+    pub fn new(event: impl Into<String>, data: Value) -> Result<Self, Error> {
+        let ev = Self {
+            event: event.into(),
+            data,
+        };
+        ev.validate()?;
+        Ok(ev)
+    }
+
+    /// Validates that `event` is non-empty, at most 128 bytes, and contains only
+    /// printable non-whitespace ASCII characters (`0x21..=0x7E`).
+    pub fn validate(&self) -> Result<(), Error> {
+        validate_event_kind(&self.event)
+    }
+}
+
+fn validate_event_kind(kind: &str) -> Result<(), Error> {
+    if kind.is_empty() {
+        return Err(Error::Protocol("MEP-3 `event` kind must not be empty".into()));
+    }
+    if kind.len() > MAX_EVENT_KIND_BYTES {
+        return Err(Error::Protocol(format!(
+            "MEP-3 `event` kind exceeds maximum of {MAX_EVENT_KIND_BYTES} bytes"
+        )));
+    }
+    if !kind.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(Error::Protocol(
+            "MEP-3 `event` kind must contain only printable non-whitespace ASCII".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// One MEP-3 NDJSON wire message (`schema == "mep.handoff/1"`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HandoffMessage {
@@ -772,6 +829,8 @@ pub enum HandoffMessage {
     Command(Command),
     /// Host-to-controller acknowledgement (`type == "ack"`).
     Ack(Ack),
+    /// Host-to-authenticated-controller one-way private notification (`type == "event"`).
+    Event(HandoffEvent),
 }
 
 fn validate_id(id: &str) -> Result<(), Error> {
@@ -971,14 +1030,17 @@ pub fn encode_line(msg: &HandoffMessage) -> Result<String, Error> {
             if h.client.name.trim().is_empty() {
                 return Err(Error::Protocol("MEP-3 hello `client.name` must not be empty".into()));
             }
-            serde_json::json!({
-                "schema": SCHEMA,
-                "type": "hello",
-                "protocol_version": h.protocol_version,
-                "token": h.token,
-                "client": h.client,
-                "capabilities": h.capabilities,
-            })
+            let mut map = serde_json::Map::new();
+            map.insert("schema".into(), Value::String(SCHEMA.into()));
+            map.insert("type".into(), Value::String("hello".into()));
+            map.insert("protocol_version".into(), Value::from(h.protocol_version));
+            map.insert("token".into(), Value::String(h.token.clone()));
+            map.insert("client".into(), serde_json::to_value(&h.client)?);
+            map.insert("capabilities".into(), serde_json::to_value(&h.capabilities)?);
+            if let Some(pid) = h.pid {
+                map.insert("pid".into(), Value::from(pid));
+            }
+            Value::Object(map)
         }
         HandoffMessage::Command(cmd) => {
             validate_id(&cmd.id)?;
@@ -1000,6 +1062,15 @@ pub fn encode_line(msg: &HandoffMessage) -> Result<String, Error> {
             map.insert("schema".into(), Value::String(SCHEMA.into()));
             map.insert("type".into(), Value::String("ack".into()));
             Value::Object(map)
+        }
+        HandoffMessage::Event(ev) => {
+            ev.validate()?;
+            serde_json::json!({
+                "schema": SCHEMA,
+                "type": "event",
+                "event": ev.event,
+                "data": ev.data,
+            })
         }
     };
 
@@ -1082,6 +1153,11 @@ pub fn decode_line(raw: &str) -> Result<HandoffMessage, Error> {
             let ack: Ack = serde_json::from_value(val)?;
             ack.validate()?;
             Ok(HandoffMessage::Ack(ack))
+        }
+        "event" => {
+            let ev: HandoffEvent = serde_json::from_value(val)?;
+            ev.validate()?;
+            Ok(HandoffMessage::Event(ev))
         }
         other => Err(Error::Protocol(format!("unsupported MEP-3 message type `{other}`"))),
     }

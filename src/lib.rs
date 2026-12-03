@@ -6,15 +6,16 @@
 //!
 //! `melee-handoff` complements read-only MEP-2 (`melee-status`) by providing:
 //! - Complete typed MEP-3 v1 NDJSON schema (`"schema": "mep.handoff/1"`):
-//!   [`Hello`], [`Command`], [`HandoffAction`], [`Ack`], [`AckCode`], [`Capability`],
-//!   [`ResumeToken`], [`HandoffMessage`], [`Descriptor`], and `16 KiB` line bounds.
+//!   [`Hello`], [`Command`], [`HandoffAction`], [`Ack`], [`AckCode`], [`HandoffEvent`],
+//!   [`Capability`], [`ResumeToken`], [`HandoffMessage`], [`Descriptor`], and `16 KiB` line bounds.
 //! - Security primitives: constant-time bearer token comparison
 //!   ([`constant_time_eq`]), strict loopback-only endpoint validation
 //!   ([`is_loopback_address`], [`parse_handoff_env`]), and fail-closed `need`
 //!   capability checks ([`check_needs`]).
 //! - Local-only transport (feature `transport`, enabled by default):
 //!   OS CSPRNG ephemeral 32-byte hex session tokens ([`generate_session_token`]),
-//!   non-blocking [`HandoffHost`], [`HandoffController`], and
+//!   non-blocking [`HandoffHost`], [`HandoffController`] (with [`HandoffController::split`]
+//!   into [`HandoffControllerReader`] / [`HandoffControllerWriter`]), and
 //!   [`HandoffControllerListener`].
 //! - Optional C99/C++17 FFI (`c-api` feature): [`C_HEADER`] and [`export_c_api!`].
 //!
@@ -38,15 +39,16 @@ use std::path::PathBuf;
 pub use ffi::C_HEADER;
 pub use schema::{
     Ack, AckCode, Capability, ClientInfo, Command, Descriptor, HANDOFF_ENV_VAR, HandoffAction, HandoffEndpoint,
-    HandoffMessage, HandoffTarget, Hello, MAX_LINE_BYTES, MatchPlayerSpec, MatchRules, PROTOCOL_VERSION, PlayerKind,
-    ResumeToken, RoomRole, SCHEMA, StageSpec, TOKEN_BYTES, TOKEN_HEX_LEN, Transport, action_to_value, check_needs,
-    constant_time_eq, decode_line, encode_line, is_loopback_address, parse_handoff_env, validate_action,
+    HandoffEvent, HandoffMessage, HandoffTarget, Hello, MAX_LINE_BYTES, MatchPlayerSpec, MatchRules, PROTOCOL_VERSION,
+    PlayerKind, ResumeToken, RoomRole, SCHEMA, StageSpec, TOKEN_BYTES, TOKEN_HEX_LEN, Transport, action_to_value,
+    check_needs, constant_time_eq, decode_line, encode_line, is_loopback_address, parse_handoff_env, validate_action,
     validate_token,
 };
 #[cfg(feature = "transport")]
 pub use transport::{
-    HandoffController, HandoffControllerListener, HandoffHost, MAX_CONTROLLERS, MAX_PENDING_COMMANDS, PendingCommand,
-    discover_hosts, discover_hosts_in, generate_session_token, registry_dir,
+    HandoffController, HandoffControllerListener, HandoffControllerReader, HandoffControllerWriter, HandoffHost,
+    MAX_CONTROLLERS, MAX_PENDING_COMMANDS, PendingCommand, discover_hosts, discover_hosts_in, generate_session_token,
+    registry_dir,
 };
 
 /// Error encoding, decoding, authenticating, discovering, or transporting MEP-3 messages.
