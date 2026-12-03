@@ -1,0 +1,11 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: melee-handoff
+Description: C99 ABI for MEP-3 Session & Scenario Handoff
+Version: @VERSION@
+Libs: -L${libdir} -lmelee_handoff
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

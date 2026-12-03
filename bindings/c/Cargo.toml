@@ -1,0 +1,24 @@
+[package]
+name = "melee-handoff-c"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Saavylab LLC <jayson@saavylab.com>"]
+repository = "https://github.com/texturesgg/melee-handoff"
+description = "C99 ABI bindings for melee-handoff (MEP-3)"
+publish = false
+
+[lib]
+name = "melee_handoff"
+crate-type = ["staticlib", "cdylib"]
+doc = false
+doctest = false
+
+[dependencies]
+melee-handoff = { path = "../..", features = ["c-api"] }
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
